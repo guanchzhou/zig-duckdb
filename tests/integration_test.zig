@@ -293,3 +293,53 @@ test "temporal types, HUGEINT/UHUGEINT, BLOB, and Conn.interrupt safety" {
     defer after.deinit();
     try testing.expectEqual(@as(i32, 7), try (try after.nextRow()).?.get(i32, 0));
 }
+
+test "queryStatic + StaticVectors + StructScanner run with zero Zig heap allocations" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const zero_alloc = failing.allocator();
+
+    var db = try duckdb.DB.openInMemory(zero_alloc, .{});
+    defer db.deinit();
+
+    var conn = try db.connect();
+    defer conn.deinit();
+
+    // 1. Zero-alloc columnar slice scan across 5,000 rows (3 chunks)
+    var static_cols = duckdb.StaticVectors(2){};
+    var res = try conn.queryStatic(
+        "SELECT range::BIGINT AS id, (range * 2.5)::DOUBLE AS val FROM range($1)",
+        .{@as(i64, 5_000)},
+        static_cols.buffer(),
+    );
+    defer res.deinit();
+
+    var count: usize = 0;
+    while (try res.nextChunk()) |chunk| {
+        const ids = try chunk.slice(i64, 0);
+        const vals = try chunk.slice(f64, 1);
+        try testing.expectEqual(ids.len, vals.len);
+        count += chunk.row_count;
+    }
+    try testing.expectEqual(@as(usize, 5_000), count);
+
+    // 2. Pre-resolved StructScanner with reversed struct field order & early break
+    const Reversed = struct {
+        val: f64,
+        id: i64,
+    };
+    var res2 = try conn.queryStatic(
+        "SELECT range::BIGINT AS id, (range * 2.5)::DOUBLE AS val FROM range(5000)",
+        .{},
+        static_cols.buffer(),
+    );
+    defer res2.deinit();
+
+    var scanner = try res2.scanner(Reversed);
+    const first = (try scanner.next()).?;
+    try testing.expectEqual(@as(i64, 0), first.id);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), first.val, 1e-9);
+    const second = (try scanner.next()).?;
+    try testing.expectEqual(@as(i64, 1), second.id);
+    try testing.expectApproxEqAbs(@as(f64, 2.5), second.val, 1e-9);
+    try testing.expectEqual(@as(usize, 0), failing.allocated_bytes);
+}

@@ -9,6 +9,7 @@ const Diagnostic = errors.Diagnostic;
 const ErrorKind = errors.ErrorKind;
 const LogicalTypeDesc = types.LogicalTypeDesc;
 const VectorView = vector_mod.VectorView;
+const StaticColumnBuffer = vector_mod.StaticColumnBuffer;
 
 /// View over one materialized 2048-row `duckdb_data_chunk` returned by `StreamResult.nextChunk()`.
 /// Slices inside `ChunkView` remain valid until the next `nextChunk()` or `StreamResult.deinit()`.
@@ -85,8 +86,11 @@ pub const RowView = struct {
             return out;
         }
 
-        inline for (st.field_names, st.field_types) |fname, FType| {
-            const col_idx = self.indexOfColumn(fname) orelse return Error.ColumnOutOfBounds;
+        inline for (st.field_names, st.field_types, 0..) |fname, FType, field_pos| {
+            const col_idx = if (field_pos < self.column_names.len and std.ascii.eqlIgnoreCase(self.column_names[field_pos], fname))
+                field_pos
+            else
+                (self.indexOfColumn(fname) orelse return Error.ColumnOutOfBounds);
             @field(out, fname) = try self.get(FType, col_idx);
         }
         return out;
@@ -99,6 +103,34 @@ pub const RowView = struct {
         return null;
     }
 };
+
+/// Pre-resolved struct cursor over `StreamResult`: maps Zig struct field names to DuckDB
+/// column indices once upfront, eliminating per-row column name lookups across millions of rows.
+pub fn StructScanner(comptime T: type) type {
+    const info = @typeInfo(T);
+    if (info != .@"struct") @compileError("StructScanner expects a struct or tuple type");
+    const st = info.@"struct";
+
+    return struct {
+        stream: *StreamResult,
+        col_indices: [st.field_names.len]usize,
+
+        pub fn next(self: *@This()) Error!?T {
+            if (self.stream.active_chunk == null or self.stream.current_row >= self.stream.current_chunk_rows) {
+                const maybe_chunk = try self.stream.nextChunk();
+                if (maybe_chunk == null) return null;
+            }
+            const row_idx = self.stream.current_row;
+            self.stream.current_row += 1;
+
+            var out: T = undefined;
+            inline for (st.field_names, st.field_types, 0..) |fname, FType, fi| {
+                @field(out, fname) = try self.stream.vectors[self.col_indices[fi]].get(FType, row_idx);
+            }
+            return out;
+        }
+    };
+}
 
 /// Streaming DuckDB 2.0 result driven by `duckdb_fetch_chunk`.
 ///
@@ -128,6 +160,25 @@ pub const StreamResult = struct {
         owned_stmt: ?c.duckdb_prepared_statement,
         static_vectors: ?[]VectorView,
     ) Error!StreamResult {
+        return initEx(allocator, raw_result, owned_stmt, static_vectors, null);
+    }
+
+    pub fn initWithBuffer(
+        allocator: std.mem.Allocator,
+        raw_result: c.duckdb_result,
+        owned_stmt: ?c.duckdb_prepared_statement,
+        static_buf: StaticColumnBuffer,
+    ) Error!StreamResult {
+        return initEx(allocator, raw_result, owned_stmt, null, static_buf);
+    }
+
+    fn initEx(
+        allocator: std.mem.Allocator,
+        raw_result: c.duckdb_result,
+        owned_stmt: ?c.duckdb_prepared_statement,
+        static_vectors: ?[]VectorView,
+        static_buf: ?StaticColumnBuffer,
+    ) Error!StreamResult {
         var res_copy = raw_result;
         var stmt_copy = owned_stmt;
 
@@ -141,8 +192,16 @@ pub const StreamResult = struct {
         const aa = arena.allocator();
         const col_count: usize = @intCast(c.duckdb_column_count(&res_copy));
 
-        const descs = aa.alloc(LogicalTypeDesc, col_count) catch return Error.OutOfMemory;
-        const names = aa.alloc([]const u8, col_count) catch return Error.OutOfMemory;
+        const descs: []LogicalTypeDesc = if (static_buf) |sb|
+            if (sb.descs.len >= col_count) sb.descs[0..col_count] else (aa.alloc(LogicalTypeDesc, col_count) catch return Error.OutOfMemory)
+        else
+            aa.alloc(LogicalTypeDesc, col_count) catch return Error.OutOfMemory;
+
+        const names: [][]const u8 = if (static_buf) |sb|
+            if (sb.names.len >= col_count) sb.names[0..col_count] else (aa.alloc([]const u8, col_count) catch return Error.OutOfMemory)
+        else
+            aa.alloc([]const u8, col_count) catch return Error.OutOfMemory;
+
         for (0..col_count) |idx| {
             const cname = c.duckdb_column_name(&res_copy, idx);
             names[idx] = if (cname != null) std.mem.span(cname) else "";
@@ -150,7 +209,9 @@ pub const StreamResult = struct {
             descs[idx] = try LogicalTypeDesc.fromLogicalType(aa, lt, true);
         }
 
-        const vecs: []VectorView = if (static_vectors) |sv|
+        const vecs: []VectorView = if (static_buf) |sb|
+            if (sb.vectors.len >= col_count) sb.vectors[0..col_count] else (aa.alloc(VectorView, col_count) catch return Error.OutOfMemory)
+        else if (static_vectors) |sv|
             if (sv.len >= col_count) sv[0..col_count] else (aa.alloc(VectorView, col_count) catch return Error.OutOfMemory)
         else
             aa.alloc(VectorView, col_count) catch return Error.OutOfMemory;
@@ -265,6 +326,33 @@ pub const StreamResult = struct {
             .column_names = self.column_names,
             .row_idx = idx,
         };
+    }
+
+    /// Create a pre-resolved typed struct iterator that maps field names to column indices once.
+    pub fn scanner(self: *StreamResult, comptime T: type) Error!StructScanner(T) {
+        const st = @typeInfo(T).@"struct";
+        var col_indices: [st.field_names.len]usize = undefined;
+        if (st.is_tuple) {
+            if (st.field_names.len > self.column_names.len) return Error.ColumnOutOfBounds;
+            inline for (0..st.field_names.len) |fi| {
+                col_indices[fi] = fi;
+            }
+        } else {
+            inline for (st.field_names, 0..) |fname, fi| {
+                col_indices[fi] = self.findColumnIndex(fname) orelse return Error.ColumnOutOfBounds;
+            }
+        }
+        return .{
+            .stream = self,
+            .col_indices = col_indices,
+        };
+    }
+
+    fn findColumnIndex(self: *const StreamResult, name: []const u8) ?usize {
+        for (self.column_names, 0..) |cname, idx| {
+            if (std.ascii.eqlIgnoreCase(cname, name)) return idx;
+        }
+        return null;
     }
 };
 

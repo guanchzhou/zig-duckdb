@@ -11,6 +11,7 @@ const Diagnostic = errors.Diagnostic;
 const ErrorKind = errors.ErrorKind;
 const StreamResult = result_mod.StreamResult;
 const VectorView = vector_mod.VectorView;
+const StaticColumnBuffer = vector_mod.StaticColumnBuffer;
 const Blob = appender_mod.Blob;
 
 /// Prepared single-statement handle backed by `duckdb_prepared_statement`.
@@ -177,6 +178,16 @@ pub const Stmt = struct {
         return self.streamWithOptions(params, null, null, false);
     }
 
+    /// Execute a prepared statement with zero Zig heap allocations for flat scalar schemas
+    /// using a caller-owned `StaticVectors(N).buffer()`.
+    pub fn streamStatic(
+        self: *Stmt,
+        params: anytype,
+        static_buf: StaticColumnBuffer,
+    ) Error!StreamResult {
+        return self.streamEx(params, null, static_buf, null, false);
+    }
+
     pub fn streamWithOptions(
         self: *Stmt,
         params: anytype,
@@ -184,19 +195,21 @@ pub const Stmt = struct {
         diag: ?*?Diagnostic,
         take_stmt_ownership: bool,
     ) Error!StreamResult {
+        return self.streamEx(params, static_vectors, null, diag, take_stmt_ownership);
+    }
+
+    pub fn streamEx(
+        self: *Stmt,
+        params: anytype,
+        static_vectors: ?[]VectorView,
+        static_buf: ?StaticColumnBuffer,
+        diag: ?*?Diagnostic,
+        take_stmt_ownership: bool,
+    ) Error!StreamResult {
         try self.bindAll(params);
 
-        var pending: c.duckdb_pending_result = null;
-        defer if (pending != null) c.duckdb_destroy_pending(&pending);
-
-        if (c.duckdb_pending_prepared(self.raw_stmt, &pending) == c.DuckDBError) {
-            const msg = if (pending != null) c.duckdb_pending_error(pending) else c.duckdb_prepare_error(self.raw_stmt);
-            errors.setDiagnostic(self.allocator, diag, .unknown, msg);
-            return Error.ExecuteFailed;
-        }
-
         var raw_res: c.duckdb_result = undefined;
-        if (c.duckdb_execute_pending(pending, &raw_res) == c.DuckDBError) {
+        if (c.duckdb_execute_prepared(self.raw_stmt, &raw_res) == c.DuckDBError) {
             const kind = ErrorKind.fromDuckDb(c.duckdb_result_error_type(&raw_res));
             errors.setDiagnostic(self.allocator, diag, kind, c.duckdb_result_error(&raw_res));
             c.duckdb_destroy_result(&raw_res);
@@ -209,6 +222,9 @@ pub const Stmt = struct {
             break :blk s;
         } else null;
 
+        if (static_buf) |sb| {
+            return StreamResult.initWithBuffer(self.allocator, raw_res, owned, sb);
+        }
         return StreamResult.init(self.allocator, raw_res, owned, static_vectors);
     }
 

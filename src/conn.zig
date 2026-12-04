@@ -12,6 +12,7 @@ const ErrorKind = errors.ErrorKind;
 const Stmt = stmt_mod.Stmt;
 const StreamResult = result_mod.StreamResult;
 const VectorView = vector_mod.VectorView;
+const StaticColumnBuffer = vector_mod.StaticColumnBuffer;
 const ChunkAppender = appender_mod.ChunkAppender;
 
 /// Lightweight in-process DuckDB connection sharing a parent `DB`.
@@ -76,6 +77,19 @@ pub const Conn = struct {
         static_vectors: []VectorView,
     ) Error!StreamResult {
         return self.queryWithOptions(sql, params, static_vectors, null);
+    }
+
+    /// Prepare, bind `params`, and stream `sql` with zero Zig heap allocations for flat scalar
+    /// schemas (<512-byte SQL) using a caller-owned `StaticVectors(N).buffer()`.
+    pub fn queryStatic(
+        self: *Conn,
+        sql: []const u8,
+        params: anytype,
+        static_buf: StaticColumnBuffer,
+    ) Error!StreamResult {
+        var stmt = try Stmt.prepare(self.allocator, self.raw_conn, sql, null);
+        errdefer stmt.deinit();
+        return stmt.streamEx(params, null, static_buf, null, true);
     }
 
     pub fn queryWithOptions(

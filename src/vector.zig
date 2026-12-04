@@ -397,15 +397,31 @@ fn matchesRawSliceType(comptime T: type, desc: LogicalTypeDesc) bool {
     return false;
 }
 
+pub const StaticColumnBuffer = struct {
+    vectors: []VectorView,
+    descs: []LogicalTypeDesc,
+    names: [][]const u8,
+};
+
 /// Optional caller-owned stack buffer for flat scalar queries so `StreamResult`
-/// avoids allocating the top-level `VectorView` slice on hot paths.
+/// avoids all Zig heap allocations (`0 allocs, 0 bytes`) on hot paths.
 pub fn StaticVectors(comptime N: usize) type {
     return struct {
         storage: [N]VectorView = undefined,
+        descs: [N]LogicalTypeDesc = undefined,
+        names: [N][]const u8 = undefined,
 
         pub fn slice(self: *@This(), count: usize) ?[]VectorView {
             if (count > N) return null;
             return self.storage[0..count];
+        }
+
+        pub fn buffer(self: *@This()) StaticColumnBuffer {
+            return .{
+                .vectors = &self.storage,
+                .descs = &self.descs,
+                .names = &self.names,
+            };
         }
     };
 }

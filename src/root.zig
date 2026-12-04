@@ -43,9 +43,11 @@ pub const StructValue = vector.StructValue;
 pub const StructField = vector.StructField;
 pub const MapSlice = vector.MapSlice;
 pub const StaticVectors = vector.StaticVectors;
+pub const StaticColumnBuffer = vector.StaticColumnBuffer;
 
 pub const ChunkView = result.ChunkView;
 pub const RowView = result.RowView;
+pub const StructScanner = result.StructScanner;
 pub const StreamResult = result.StreamResult;
 
 pub const Stmt = stmt.Stmt;
