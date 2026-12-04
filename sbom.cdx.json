@@ -1,0 +1,70 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:7c3f8a12-4d91-4b88-a3f5-6e2d09c41b77",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-01T00:00:00Z",
+    "tools": [
+      {
+        "vendor": "zig-duckdb",
+        "name": "hand-authored-from-build.zig.zon",
+        "version": "0.1.0"
+      }
+    ],
+    "component": {
+      "type": "library",
+      "bom-ref": "pkg:generic/zig-duckdb@0.1.0",
+      "name": "zig-duckdb",
+      "version": "0.1.0",
+      "description": "Fast, security-hardened Zig 0.17+ driver for DuckDB 2.0+",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/guanchzhou/zig-duckdb"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:github/duckdb/duckdb@v2.0.1",
+      "name": "duckdb",
+      "version": "2.0.1",
+      "description": "DuckDB C shared library (libduckdb 2.0.1)",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/duckdb/duckdb"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:generic/zig-duckdb@0.1.0",
+      "dependsOn": [
+        "pkg:github/duckdb/duckdb@v2.0.1"
+      ]
+    },
+    {
+      "ref": "pkg:github/duckdb/duckdb@v2.0.1",
+      "dependsOn": []
+    }
+  ]
+}

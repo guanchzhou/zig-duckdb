@@ -1,0 +1,43 @@
+.{
+    .name = .zig_duckdb,
+    .version = "0.1.0",
+    .fingerprint = 0x90f98a2c545fef57, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .duckdb_linux_amd64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-amd64.tar.gz",
+            .hash = "N-V-__8AAHt91gX_Jc869A5qWPOemc-7hHbIXDva5zygnU_N",
+            .lazy = true,
+        },
+        .duckdb_linux_arm64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-arm64.tar.gz",
+            .hash = "N-V-__8AAAtUDQbjvylArLz4rmDpoBx0_Zf3vbB7e0ZNf7vQ",
+            .lazy = true,
+        },
+        .duckdb_macos_arm64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-osx-arm64.tar.gz",
+            .hash = "N-V-__8AAMNw_AM0SM6xgjryapltxxAmkFKpPDvAanN3O5kv",
+            .lazy = true,
+        },
+        .duckdb_macos_amd64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-osx-amd64.tar.gz",
+            .hash = "N-V-__8AAIOEJwRTD1LEFi_Xv_c_unEoINn_WUjiKDociGxP",
+            .lazy = true,
+        },
+        .duckdb_windows_amd64 = .{
+            .url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-windows-amd64.tar.gz",
+            .hash = "N-V-__8AAP69-AODdTDXvn9QAbMZQJb5TrhZD5KRmTMsxpv9",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "LICENSE",
+        "README.md",
+        "CHANGELOG.md",
+        "sbom.cdx.json",
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+    },
+}
