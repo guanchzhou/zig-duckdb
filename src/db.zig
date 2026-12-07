@@ -32,8 +32,9 @@ pub const Config = struct {
 
     /// One-field security sandbox for untrusted SQL or multi-tenant inputs:
     /// sets `allow_community_extensions = false`, `allow_unsigned_extensions = false`,
+    /// `autoinstall_known_extensions = false`, `autoload_known_extensions = false`,
     /// `enable_external_access = false` (blocks filesystem/network reads & `COPY TO`),
-    /// and `lock_configuration = true` (prevents SQL `SET` from re-enabling them!).
+    /// and `lock_configuration = true` (prevents SQL `SET` from re-enabling them).
     sandboxed: bool = false,
 
     /// Optional explicit worker thread count (`threads`).
@@ -130,11 +131,17 @@ pub const DB = struct {
         if (config.sandboxed) {
             // Applied last so `lock_configuration = true` seals every preceding setting
             // and blocks untrusted SQL from running `SET enable_external_access = true`
-            // or loading unsigned/community extensions.
+            // or auto-installing/loading extensions.
             if (c.duckdb_set_config(raw_cfg, "allow_community_extensions", "false") == c.DuckDBError) {
                 return Error.ConfigError;
             }
             if (c.duckdb_set_config(raw_cfg, "allow_unsigned_extensions", "false") == c.DuckDBError) {
+                return Error.ConfigError;
+            }
+            if (c.duckdb_set_config(raw_cfg, "autoinstall_known_extensions", "false") == c.DuckDBError) {
+                return Error.ConfigError;
+            }
+            if (c.duckdb_set_config(raw_cfg, "autoload_known_extensions", "false") == c.DuckDBError) {
                 return Error.ConfigError;
             }
             if (c.duckdb_set_config(raw_cfg, "enable_external_access", "false") == c.DuckDBError) {

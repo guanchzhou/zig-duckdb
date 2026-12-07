@@ -2,21 +2,22 @@
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
   "serialNumber": "urn:uuid:7c3f8a12-4d91-4b88-a3f5-6e2d09c41b77",
-  "version": 1,
+  "version": 2,
   "metadata": {
-    "timestamp": "2026-12-01T00:00:00Z",
+    "timestamp": "2026-12-07T00:00:00Z",
     "tools": [
       {
         "vendor": "zig-duckdb",
         "name": "hand-authored-from-build.zig.zon",
-        "version": "0.1.0"
+        "version": "0.2.0"
       }
     ],
     "component": {
       "type": "library",
-      "bom-ref": "pkg:generic/zig-duckdb@0.1.0",
+      "bom-ref": "pkg:generic/zig-duckdb@0.2.0",
+      "purl": "pkg:github/guanchzhou/zig-duckdb@v0.2.0",
       "name": "zig-duckdb",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "Fast, security-hardened Zig 0.17+ driver for DuckDB 2.0+",
       "licenses": [
         {
@@ -37,6 +38,7 @@
     {
       "type": "library",
       "bom-ref": "pkg:github/duckdb/duckdb@v2.0.1",
+      "purl": "pkg:github/duckdb/duckdb@v2.0.1",
       "name": "duckdb",
       "version": "2.0.1",
       "description": "DuckDB C shared library (libduckdb 2.0.1)",
@@ -51,13 +53,63 @@
         {
           "type": "vcs",
           "url": "https://github.com/duckdb/duckdb"
+        },
+        {
+          "type": "distribution",
+          "url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-amd64.tar.gz",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e"
+            }
+          ]
+        },
+        {
+          "type": "distribution",
+          "url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-linux-arm64.tar.gz",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593"
+            }
+          ]
+        },
+        {
+          "type": "distribution",
+          "url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-osx-arm64.tar.gz",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "d71e4800350f1135bc3f80a2e5cbcc01e199ca03759edf5a376db308b514b341"
+            }
+          ]
+        },
+        {
+          "type": "distribution",
+          "url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-osx-amd64.tar.gz",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "e12f174ef01575590ec6e27a5d475308680a9e15292691623d9848c0fc5a9ba8"
+            }
+          ]
+        },
+        {
+          "type": "distribution",
+          "url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-shared-libs-windows-amd64.tar.gz",
+          "hashes": [
+            {
+              "alg": "SHA-256",
+              "content": "d51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce"
+            }
+          ]
         }
       ]
     }
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/zig-duckdb@0.1.0",
+      "ref": "pkg:generic/zig-duckdb@0.2.0",
       "dependsOn": [
         "pkg:github/duckdb/duckdb@v2.0.1"
       ]

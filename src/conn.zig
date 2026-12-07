@@ -1,10 +1,12 @@
 const std = @import("std");
 const c = @import("duckdb_c");
 const errors = @import("errors.zig");
+const types = @import("types.zig");
 const stmt_mod = @import("stmt.zig");
 const result_mod = @import("result.zig");
 const vector_mod = @import("vector.zig");
 const appender_mod = @import("appender.zig");
+const udf_mod = @import("udf.zig");
 
 const Error = errors.Error;
 const Diagnostic = errors.Diagnostic;
@@ -14,6 +16,36 @@ const StreamResult = result_mod.StreamResult;
 const VectorView = vector_mod.VectorView;
 const StaticColumnBuffer = vector_mod.StaticColumnBuffer;
 const ChunkAppender = appender_mod.ChunkAppender;
+const QueryAppenderOptions = appender_mod.QueryAppenderOptions;
+const ScalarUdfOptions = udf_mod.ScalarUdfOptions;
+
+/// RAII transaction guard over a `Conn`.
+///
+/// Automatically rolls back in `deinit()` if `commit()` was not reached (for example on early
+/// `try` error return), preventing dangling open/aborted transaction states on the connection.
+pub const Tx = struct {
+    conn: *Conn,
+    active: bool = true,
+
+    pub fn commit(self: *Tx) Error!void {
+        if (!self.active) return Error.TransactionFailed;
+        self.active = false;
+        _ = try self.conn.exec("COMMIT", .{});
+    }
+
+    pub fn rollback(self: *Tx) Error!void {
+        if (!self.active) return;
+        self.active = false;
+        _ = try self.conn.exec("ROLLBACK", .{});
+    }
+
+    pub fn deinit(self: *Tx) void {
+        if (self.active) {
+            self.active = false;
+            _ = self.conn.exec("ROLLBACK", .{}) catch {};
+        }
+    }
+};
 
 /// Lightweight in-process DuckDB connection sharing a parent `DB`.
 ///
@@ -49,6 +81,12 @@ pub const Conn = struct {
         if (self.raw_conn != null) {
             c.duckdb_interrupt(self.raw_conn);
         }
+    }
+
+    /// Start an MVCC transaction guarded by an RAII `Tx` handle (`defer tx.deinit()` auto-rolls back unless committed).
+    pub fn begin(self: *Conn) Error!Tx {
+        _ = try self.exec("BEGIN TRANSACTION", .{});
+        return .{ .conn = self, .active = true };
     }
 
     /// Prepare a single SQL statement (multi-statement strings are rejected with `Error.MultiStatementRejected`).
@@ -104,6 +142,39 @@ pub const Conn = struct {
         return stmt.streamWithOptions(params, static_vectors, diag, true);
     }
 
+    /// Zero-allocation convenience helper: execute `sql`, read column 0 of the first row as `T`,
+    /// and return `null` when the result set is empty.
+    ///
+    /// Rejects borrowed slice types (`[]const u8`) at comptime because the underlying `DataChunk`
+    /// is destroyed before returning; use `queryStatic` / `query` for zero-copy string slices.
+    pub fn scalar(self: *Conn, comptime T: type, sql: []const u8, params: anytype) Error!?T {
+        comptime assertValueOutlivesChunk(T);
+        var static_vecs = vector_mod.StaticVectors(4){};
+        var res = try self.queryStatic(sql, params, static_vecs.buffer());
+        defer res.deinit();
+
+        const first = (try res.nextRow()) orelse return null;
+        return try first.get(T, 0);
+    }
+
+    /// Zero-allocation convenience helper: execute `sql`, decode the first row into struct/tuple `T`,
+    /// and return `null` when the result set is empty.
+    ///
+    /// Rejects structs containing borrowed slices (`[]const u8`) at comptime to prevent dangling pointers.
+    pub fn row(self: *Conn, comptime T: type, sql: []const u8, params: anytype) Error!?T {
+        const info = @typeInfo(T);
+        if (info != .@"struct") @compileError("Conn.row expects a struct or tuple type");
+        comptime assertValueOutlivesChunk(T);
+
+        const cap = comptime @max(8, info.@"struct".field_names.len);
+        var static_vecs = vector_mod.StaticVectors(cap){};
+        var res = try self.queryStatic(sql, params, static_vecs.buffer());
+        defer res.deinit();
+
+        const first = (try res.nextRow()) orelse return null;
+        return try first.scan(T);
+    }
+
     /// Prepare, bind `params`, and execute a single non-result statement (`INSERT`, `UPDATE`, `DELETE`, `CREATE`).
     /// Rejects multi-statement SQL strings.
     pub fn exec(self: *Conn, sql: []const u8, params: anytype) Error!u64 {
@@ -149,4 +220,69 @@ pub const Conn = struct {
     ) Error!ChunkAppender {
         return ChunkAppender.init(self.allocator, self.raw_conn, schema, table, diag);
     }
+
+    /// Open a vectorized `ChunkAppender` targeting a 3-part `catalog.schema.table`
+    /// (for example attached Iceberg / S3 Tables / PostgreSQL / DuckDB catalogs).
+    pub fn appenderCatalog(
+        self: *Conn,
+        catalog: ?[]const u8,
+        schema: ?[]const u8,
+        table: []const u8,
+    ) Error!ChunkAppender {
+        return ChunkAppender.initCatalog(self.allocator, self.raw_conn, catalog, schema, table, null);
+    }
+
+    /// Open a DuckDB 2.0 query-backed `ChunkAppender` (`duckdb_appender_create_query`) that streams
+    /// 2048-row `DataChunk`s into `INSERT ... ON CONFLICT DO UPDATE`, `MERGE INTO`, `UPDATE`, or `DELETE`.
+    pub fn queryAppender(
+        self: *Conn,
+        query_sql: []const u8,
+        column_types: []const types.TypeId,
+        opts: QueryAppenderOptions,
+    ) Error!ChunkAppender {
+        return ChunkAppender.initQuery(self.allocator, self.raw_conn, query_sql, column_types, opts, null);
+    }
+
+    pub fn queryAppenderDiag(
+        self: *Conn,
+        query_sql: []const u8,
+        column_types: []const types.TypeId,
+        opts: QueryAppenderOptions,
+        diag: *?Diagnostic,
+    ) Error!ChunkAppender {
+        return ChunkAppender.initQuery(self.allocator, self.raw_conn, query_sql, column_types, opts, diag);
+    }
+
+    /// Register a comptime-typed Zig function as a vectorized DuckDB 2.0 scalar UDF on this connection.
+    pub fn registerScalarFn(self: *Conn, name: []const u8, comptime func: anytype) Error!void {
+        return udf_mod.registerScalarFn(self.allocator, self.raw_conn, name, func, .{});
+    }
+
+    pub fn registerScalarFnWithOptions(
+        self: *Conn,
+        name: []const u8,
+        comptime func: anytype,
+        opts: ScalarUdfOptions,
+    ) Error!void {
+        return udf_mod.registerScalarFn(self.allocator, self.raw_conn, name, func, opts);
+    }
 };
+
+fn assertValueOutlivesChunk(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .pointer => @compileError(
+            "Conn.scalar / Conn.row destroys the underlying DataChunk before returning; " ++
+                "borrowed pointer/slice type `" ++ @typeName(T) ++ "` would dangle. Use Conn.queryStatic or Conn.query instead.",
+        ),
+        .optional => |opt| assertValueOutlivesChunk(opt.child),
+        .@"struct" => |st| {
+            if (T == vector_mod.ListSlice or T == vector_mod.ArraySlice or T == vector_mod.StructValue or T == vector_mod.MapSlice) {
+                @compileError("Conn.scalar / Conn.row cannot return borrowed nested view `" ++ @typeName(T) ++ "`");
+            }
+            for (st.field_types) |ft| {
+                assertValueOutlivesChunk(ft);
+            }
+        },
+        else => {},
+    }
+}

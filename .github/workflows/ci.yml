@@ -71,6 +71,9 @@ jobs:
       - name: Build API docs
         run: zig build docs -Dsystem_libduckdb=false
 
+      - name: Compile benchmark suite (ReleaseFast)
+        run: zig build bench-compile -Doptimize=ReleaseFast -Dsystem_libduckdb=false
+
   zig-master:
     name: zig master
     runs-on: ubuntu-24.04
@@ -88,5 +91,7 @@ jobs:
           version: master
           use-cache: false
 
-      - name: Run unit & DuckDB 2.0.1 integration tests (Zig master)
-        run: zig build test -Dsystem_libduckdb=false --summary all
+      - name: Run unit & DuckDB 2.0.1 integration tests + bench build (Zig master)
+        run: |
+          zig build test -Dsystem_libduckdb=false --summary all
+          zig build bench-compile -Doptimize=ReleaseFast -Dsystem_libduckdb=false

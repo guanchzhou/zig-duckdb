@@ -7,9 +7,54 @@ const Error = errors.Error;
 const TypeId = types.TypeId;
 const LogicalTypeDesc = types.LogicalTypeDesc;
 
+comptime {
+    std.debug.assert(@sizeOf(types.Date) == @sizeOf(c.duckdb_date) and @alignOf(types.Date) == @alignOf(c.duckdb_date));
+    std.debug.assert(@sizeOf(types.Time) == @sizeOf(c.duckdb_time) and @alignOf(types.Time) == @alignOf(c.duckdb_time));
+    std.debug.assert(@sizeOf(types.Timestamp) == @sizeOf(c.duckdb_timestamp) and @alignOf(types.Timestamp) == @alignOf(c.duckdb_timestamp));
+    std.debug.assert(@sizeOf(types.Interval) == @sizeOf(c.duckdb_interval) and @alignOf(types.Interval) == @alignOf(c.duckdb_interval));
+}
+
+/// Safe, zero-copy columnar view over a `VARCHAR` or `BLOB` `duckdb_vector`.
+/// Eliminates per-row type switching while hiding raw `duckdb_string_t` pointer casts.
+pub const StringColumnView = struct {
+    entries: [*]const c.duckdb_string_t,
+    validity: ?[*]const u64,
+    len: usize,
+
+    pub inline fn isValid(self: StringColumnView, row: usize) bool {
+        const mask = self.validity orelse return true;
+        const word = mask[row >> 6];
+        const bit: u6 = @truncate(row & 63);
+        return (word & (@as(u64, 1) << bit)) != 0;
+    }
+
+    pub inline fn isNull(self: StringColumnView, row: usize) bool {
+        return !self.isValid(row);
+    }
+
+    /// Unchecked zero-copy slice access for tight `0..chunk.row_count` loops on non-NULL columns.
+    pub inline fn getUnchecked(self: StringColumnView, row: usize) []const u8 {
+        return types.sliceDuckString(&self.entries[row]);
+    }
+
+    /// Bounds- and NULL-checked zero-copy string slice at `row`.
+    pub inline fn get(self: StringColumnView, row: usize) Error![]const u8 {
+        if (row >= self.len) return Error.RowOutOfBounds;
+        if (!self.isValid(row)) return Error.NullValue;
+        return types.sliceDuckString(&self.entries[row]);
+    }
+
+    /// Bounds-checked optional string slice at `row` (`null` when SQL `NULL`).
+    pub inline fn getOptional(self: StringColumnView, row: usize) Error!?[]const u8 {
+        if (row >= self.len) return Error.RowOutOfBounds;
+        if (!self.isValid(row)) return null;
+        return types.sliceDuckString(&self.entries[row]);
+    }
+};
+
 /// Zero-copy columnar view over a single `duckdb_vector` (or nested child vector) within a `DataChunk`.
 ///
-/// Hot-loop callers can grab raw typed slices directly via `slice(i64)` + `validityMask()`,
+/// Hot-loop callers can grab raw typed slices directly via `slice(i64)` / `strings()` + `validityMask()`,
 /// while ergonomic callers can read individual cells or nested `LIST` / `STRUCT` / `MAP` / `ARRAY` values.
 pub const VectorView = struct {
     desc: *const LogicalTypeDesc,
@@ -93,7 +138,8 @@ pub const VectorView = struct {
         return mask[0..word_count];
     }
 
-    /// Direct zero-copy slice over fixed-width primitive column buffers (`i64`, `i32`, `f64`, `bool`, etc.).
+    /// Direct zero-copy slice over fixed-width primitive/temporal column buffers
+    /// (`i64`, `i32`, `f64`, `bool`, `Date`, `Time`, `Timestamp`, `Interval`, etc.).
     /// Check `validityMask()` or `isValid(row)` alongside this slice when the column is nullable.
     pub fn slice(self: *const VectorView, comptime T: type) Error![]const T {
         if (!matchesRawSliceType(T, self.desc.*)) return Error.TypeMismatch;
@@ -103,7 +149,25 @@ pub const VectorView = struct {
         return typed[0..self.len];
     }
 
-    /// Read a typed value at `row`. Support optional types (`?i64`, `?[]const u8`, etc.) for nullable columns.
+    /// Obtain a zero-copy `StringColumnView` over a `VARCHAR` or `BLOB` vector.
+    pub fn strings(self: *const VectorView) Error!StringColumnView {
+        switch (self.desc.*) {
+            .scalar => |id| if (id != .varchar and id != .blob) return Error.TypeMismatch,
+            else => return Error.TypeMismatch,
+        }
+        const dummy: [1]c.duckdb_string_t = undefined;
+        const entries: [*]const c.duckdb_string_t = if (self.len > 0 and self.data_ptr != null)
+            @ptrCast(@alignCast(self.data_ptr.?))
+        else
+            &dummy;
+        return .{
+            .entries = entries,
+            .validity = self.validity,
+            .len = self.len,
+        };
+    }
+
+    /// Read a typed value at `row`. Supports optional types (`?i64`, `?[]const u8`, etc.) for nullable columns.
     pub fn get(self: *const VectorView, comptime T: type, row: usize) Error!T {
         if (row >= self.len) return Error.RowOutOfBounds;
 
@@ -147,7 +211,12 @@ pub const VectorView = struct {
         }
         if (T == i8) return if (self.desc.typeId() == .tinyint) self.rawElem(i8, row) else Error.TypeMismatch;
         if (T == i16) return if (self.desc.typeId() == .smallint) self.rawElem(i16, row) else Error.TypeMismatch;
-        if (T == i32) return if (self.desc.typeId() == .integer) self.rawElem(i32, row) else Error.TypeMismatch;
+        if (T == i32) {
+            return switch (self.desc.typeId()) {
+                .integer, .date => self.rawElem(i32, row),
+                else => Error.TypeMismatch,
+            };
+        }
         if (T == i64) {
             return switch (self.desc.typeId()) {
                 .bigint, .timestamp, .timestamp_tz, .timestamp_s, .timestamp_ms, .timestamp_ns, .time => self.rawElem(i64, row),
@@ -200,6 +269,9 @@ pub const VectorView = struct {
         if (T == types.Timestamp) {
             return switch (self.desc.typeId()) {
                 .timestamp, .timestamp_tz => .{ .micros = self.rawElem(c.duckdb_timestamp, row).micros },
+                .timestamp_s => try types.Timestamp.fromUnixSeconds(self.rawElem(i64, row)),
+                .timestamp_ms => try types.Timestamp.fromUnixMillis(self.rawElem(i64, row)),
+                .timestamp_ns => types.Timestamp.fromUnixNanos(self.rawElem(i64, row)),
                 else => Error.TypeMismatch,
             };
         }
@@ -233,7 +305,7 @@ pub const VectorView = struct {
         if (T == MapSlice) return self.mapAt(row);
         if (T == ArraySlice) return self.arrayAt(row);
 
-        // Comptime Zig struct decoding from a DuckDB STRUCT column!
+        // Comptime Zig struct decoding from a DuckDB STRUCT column.
         if (@typeInfo(T) == .@"struct") {
             const st = @typeInfo(T).@"struct";
             const sv = try self.structAt(row);
@@ -351,7 +423,7 @@ pub const StructValue = struct {
 
     pub fn fieldByName(self: StructValue, name: []const u8) ?StructField {
         for (self.field_names, 0..) |fname, idx| {
-            if (std.mem.eql(u8, fname, name)) {
+            if (std.ascii.eqlIgnoreCase(fname, name)) {
                 return .{ .col = &self.fields[idx], .row = self.row };
             }
         }
@@ -386,14 +458,21 @@ fn matchesRawSliceType(comptime T: type, desc: LogicalTypeDesc) bool {
     if (T == bool) return id == .boolean;
     if (T == i8) return id == .tinyint;
     if (T == i16) return id == .smallint;
-    if (T == i32) return id == .integer;
-    if (T == i64) return id == .bigint or id == .timestamp or id == .timestamp_tz or id == .time;
+    if (T == i32) return id == .integer or id == .date;
+    if (T == i64) {
+        return id == .bigint or id == .timestamp or id == .timestamp_tz or
+            id == .timestamp_s or id == .timestamp_ms or id == .timestamp_ns or id == .time;
+    }
     if (T == u8) return id == .utinyint;
     if (T == u16) return id == .usmallint;
     if (T == u32) return id == .uinteger;
     if (T == u64) return id == .ubigint;
     if (T == f32) return id == .float;
     if (T == f64) return id == .double;
+    if (T == types.Date) return id == .date;
+    if (T == types.Time) return id == .time;
+    if (T == types.Timestamp) return id == .timestamp or id == .timestamp_tz;
+    if (T == types.Interval) return id == .interval;
     return false;
 }
 

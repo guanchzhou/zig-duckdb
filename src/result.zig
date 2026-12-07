@@ -29,7 +29,7 @@ pub const ChunkView = struct {
 
     pub fn columnByName(self: ChunkView, name: []const u8) ?*const VectorView {
         for (self.column_names, 0..) |cname, idx| {
-            if (std.mem.eql(u8, cname, name)) return &self.columns[idx];
+            if (std.ascii.eqlIgnoreCase(cname, name)) return &self.columns[idx];
         }
         return null;
     }
@@ -37,6 +37,12 @@ pub const ChunkView = struct {
     pub fn slice(self: ChunkView, comptime T: type, col_idx: usize) Error![]const T {
         const col = try self.column(col_idx);
         return col.slice(T);
+    }
+
+    /// Obtain a zero-copy `StringColumnView` over a `VARCHAR` or `BLOB` column.
+    pub fn strings(self: ChunkView, col_idx: usize) Error!vector_mod.StringColumnView {
+        const col = try self.column(col_idx);
+        return col.strings();
     }
 
     pub fn get(self: ChunkView, comptime T: type, col_idx: usize, row_idx: usize) Error!T {

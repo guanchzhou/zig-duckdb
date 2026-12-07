@@ -17,30 +17,32 @@ Most database drivers wrap analytical engines like OLTP row stores: copying cell
 
 ### 1. More Secure by Design
 
-- **Immutable SQL sandboxing (`.sandboxed = true`):** One config flag disables host filesystem/HTTP/S3 access (`enable_external_access = false`), blocks unsigned and community extensions (`allow_unsigned_extensions = false`, `allow_community_extensions = false`), **and seals configuration with `lock_configuration = true`**. Wrappers that set `enable_external_access = false` without locking configuration leave runtime settings mutable; sealing with `lock_configuration = true` ensures untrusted SQL cannot re-enable access or alter settings via `SET`.
-- **Stacked-query SQL injection rejection (`Error.MultiStatementRejected`):** `Stmt.prepare`, `Conn.query`, `Conn.queryStatic`, and `Conn.exec` inspect statement boundaries via `duckdb_extract_statements` and reject multi-statement strings (`SELECT 1; COPY secrets TO ...`) before execution. Intentional multi-statement DDL migrations use `Conn.execScript` explicitly.
-- **Interior NUL-byte (`\x00`) boundary guard (`Error.NulByteInInput`):** Every SQL string, file path, table name, identifier, literal, and config key/value passes through `StackZ`, rejecting embedded `\x00` bytes before crossing into C so `const char *` APIs never silently truncate predicates.
-- **Safe DDL quoting (`quoteIdentifier` & `quoteLiteral`):** Built-in NUL-checked escaping for DuckDB statements where SQL grammar forbids `$1` parameters (`CREATE SECRET`, `ATTACH`, `COPY ... TO`).
-- **Runtime ABI & supply-chain verification:** `ensureDuckDbV2Runtime()` verifies `duckdb_library_version()` is `v2.x+` at `DB.open` time to prevent silent struct-ABI corruption if an older `libduckdb` 1.x appears on `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`. When `-Dsystem_libduckdb=false`, `build.zig.zon` fetches official prebuilt DuckDB `v2.0.1` archives pinned by cryptographic hash. Releases ship GPG-signed tags, CycloneDX SBOMs, and `CodeQL` + `zizmor` + `actionlint` CI gates.
+- **Immutable SQL sandboxing (`.sandboxed = true`):** One config flag disables host filesystem/HTTP/S3 access (`enable_external_access = false`), disables extension auto-install/auto-load (`autoinstall_known_extensions = false`, `autoload_known_extensions = false`), blocks unsigned and community extensions (`allow_unsigned_extensions = false`, `allow_community_extensions = false`), **and seals configuration with `lock_configuration = true`**. Wrappers that set `enable_external_access = false` without locking configuration leave runtime settings mutable; sealing with `lock_configuration = true` ensures untrusted SQL cannot re-enable access or alter settings via `SET`.
+- **Stacked-query SQL injection rejection (`Error.MultiStatementRejected`):** `Stmt.prepare`, `Conn.query`, `Conn.queryStatic`, `Conn.scalar`, `Conn.row`, and `Conn.exec` inspect statement boundaries via `duckdb_extract_statements` and reject multi-statement strings (`SELECT 1; COPY secrets TO ...`) before execution. Intentional multi-statement DDL migrations use `Conn.execScript` explicitly.
+- **Interior NUL-byte (`\x00`) boundary guard (`Error.NulByteInInput`):** Every SQL string, file path, table name, identifier, literal, UDF name, and config key/value passes through `StackZ`, rejecting embedded `\x00` bytes before crossing into C so `const char *` APIs never silently truncate predicates.
+- **Comptime lifetime guard on convenience queries:** `Conn.scalar` and `Conn.row` reject borrowed slice return types (`[]const u8`) at compile time so callers can never return a dangling pointer into a destroyed `DataChunk`.
+- **Runtime ABI & supply-chain verification:** `ensureDuckDbV2Runtime()` verifies `duckdb_library_version()` is `v2.x+` at `DB.open` time to prevent silent struct-ABI corruption if an older `libduckdb` 1.x appears on `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`. When `-Dsystem_libduckdb=false`, `build.zig.zon` fetches official prebuilt DuckDB `v2.0.1` archives pinned by cryptographic hash (with full SHA-256 digests recorded in `sbom.cdx.json`).
 
 ### 2. Faster — Zero-Copy Columnar Vectors & Zero Zig Heap Allocations
 
-- **Direct `DataChunk` vector slices (`chunk.slice(T, col)`):** Exposes DuckDB's contiguous 2,048-row column buffers (`[]const i64`, `[]const f64`, `[]const i32`, etc.) and 64-bit validity bitmasks directly to Zig so LLVM auto-vectorizes (`NEON` / `AVX2`) over DuckDB memory with zero copies and zero per-row type switches.
-- **Proven zero Zig heap allocations (`0 allocs, 0 B`):** `Conn.queryStatic` + `StaticVectors(N).buffer()` keep column descriptors, names, and vector views on the caller's stack, while `StackZ` converts `< 512`-byte SQL/paths to NUL-terminated C strings on the stack. Zero-allocation execution is enforced in `tests/integration_test.zig` using `std.testing.FailingAllocator` (`fail_index = 0`).
-- **Inline `duckdb_string_t` & pre-resolved `StructScanner(T)`:** Strings `<= 12` bytes are read directly from DuckDB's 16-byte inline `duckdb_string_t` struct without a pointer chase or `strlen`. When you want typed structs instead of raw column slices, `stream.scanner(MyStruct)` resolves struct field names to column indices **once** per query rather than comparing column names per row.
-- **Vectorized `ChunkAppender` (`26.60 M rows/s`):** Writes 2,048-row typed column vectors and validity masks directly into a `duckdb_data_chunk` and flushes once per batch via `duckdb_append_data_chunk` (**1.19x faster** than row-by-row C appenders and **950x faster** than transactional `INSERT` statements).
+- **Direct `DataChunk` vector slices (`chunk.slice(T, col)` & `chunk.strings(col)`):** Exposes DuckDB's contiguous 2,048-row column buffers (`[]const i64`, `[]const f64`, `[]const Date`, `[]const Timestamp`, `StringColumnView`, etc.) and 64-bit validity bitmasks directly to Zig so LLVM auto-vectorizes (`NEON` / `AVX2`) over DuckDB memory with zero copies and zero per-row type switches.
+- **Proven zero Zig heap allocations (`0 allocs, 0 B`):** `Conn.queryStatic`, `Stmt.streamStatic`, `Conn.scalar`, and `Conn.row` keep column descriptors, names, and vector views on the caller's stack via `StaticVectors(N).buffer()`, while `Stmt.bind` uses direct `duckdb_bind_varchar_length` without allocating temporary `duckdb_value` handles. Zero-allocation execution is enforced in `tests/integration_test.zig` using `std.testing.FailingAllocator` (`fail_index = 0`).
+- **Inline `duckdb_string_t` read & write + `StructScanner(T)`:** Strings `<= 12` bytes are decoded and written directly inside DuckDB's 16-byte inline `duckdb_string_t` slot without heap indirection or per-row FFI calls. `stream.scanner(MyStruct)` resolves struct field names to column indices **once** per query rather than comparing column names per row.
+- **`35.64 M rows/s` `ChunkAppender` + DuckDB 2.0 `queryAppender`:** `appendColumns` `@memcpy`s contiguous Zig slices straight into 2,048-row `DataChunk` buffers (**1.51x faster** than DuckDB's row-by-row C appender and **1,188x faster** than transactional `INSERT`s). `Conn.queryAppender` streams 2,048-row `DataChunk`s directly into `INSERT ... ON CONFLICT DO UPDATE` upserts or `MERGE INTO` without staging tables.
+- **Comptime-typed vectorized Zig scalar UDFs (`Conn.registerScalarFn`):** Register native Zig functions directly on DuckDB's vectorized execution engine with automatic SQL `NULL` propagation, optional `?T` special `NULL` handling, and `!T` error propagation.
 
 ### 3. More Reliable in Production
 
-- **Compile-time ban on deprecated C APIs (`DUCKDB_API_ALLOW_DEPRECATED = 0`):** `src/duckdb_c.h` compiles with `DUCKDB_API_ALLOW_DEPRECATED = 0`, stripping every deprecated DuckDB 0.x/1.x symbol (`duckdb_result_chunk_count`, `duckdb_result_get_chunk`, `duckdb_value_*`) at compile time so future DuckDB 2.x upgrades cannot break on removed legacy functions.
-- **Mid-stream failure & cancellation integrity:** `duckdb_fetch_chunk` returns `NULL` on **both** normal end-of-stream and mid-query runtime errors. Naive loops silently treat mid-stream failures (dropped S3 reads, out-of-memory spills, or `Conn.interrupt()` timeouts) as clean EOF and return truncated data. `StreamResult.nextChunk` checks `duckdb_result_error` on `NULL` and surfaces typed `Diagnostic` details (`ErrorKind` + DuckDB message).
-- **Zero C handle leaks on every control path:** Every `duckdb_config` (`defer duckdb_destroy_config`), `duckdb_extracted_statements`, `duckdb_prepared_statement`, `duckdb_logical_type`, `duckdb_value`, `duckdb_data_chunk` (including early `break` out of `while (try stream.nextChunk())`), `duckdb_result`, and `duckdb_appender` is deterministically destroyed and verified leak-free under `std.testing.allocator` in `Debug` and `ReleaseSafe` across Linux `x86_64`, Linux `aarch64`, and macOS `aarch64`.
+- **Compile-time ban on deprecated C APIs (`DUCKDB_API_ALLOW_DEPRECATED = 0`):** `src/duckdb_c.h` compiles with `DUCKDB_API_ALLOW_DEPRECATED = 0`, stripping every deprecated DuckDB 0.x/1.x symbol (`duckdb_result_chunk_count`, `duckdb_result_get_chunk`, `duckdb_value_*`) at compile time.
+- **RAII transactions (`Conn.begin` -> `Tx`):** `defer tx.deinit()` automatically issues `ROLLBACK` whenever an error returns before `tx.commit()`, preventing connections from being stranded in open or aborted transaction states.
+- **Parquet / Arrow / Iceberg physical timestamp fidelity:** `VectorView.get(Timestamp, row)` and `ChunkAppender` transparently convert `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS`, `TIMESTAMP`, and `TIMESTAMPTZ`, alongside lossless `Decimal.formatBuf`, comptime `Date.fromYmd`/`toYmd`, `Time.fromHms`/`toHms`, and `Uuid.parse`.
+- **Mid-stream failure & leak-free C lifetimes:** `StreamResult.nextChunk` checks `duckdb_result_error` whenever `duckdb_fetch_chunk` returns `NULL` so mid-stream I/O failures or `Conn.interrupt()` cancellations are never mistaken for clean EOF, and every DuckDB C handle is verified leak-free under `std.testing.allocator` in `Debug` and `ReleaseSafe`.
 
 ---
 
 ## Benchmarks & Library Comparison
 
-![DuckDB v2.0.1 Throughput Comparison — zig-duckdb vs Alternative Drivers](docs/assets/benchmark.svg)
+![DuckDB v2.0.1 Throughput Comparison — zig-duckdb v0.2.0 vs Alternative Drivers](docs/assets/benchmark.svg)
 
 Measured on Apple Silicon (macOS, 4 DuckDB worker threads), Zig `0.17.1` (`ReleaseFast`), against the same `libduckdb` `v2.0.1` binary and the same 3-column schema `(id BIGINT, category VARCHAR, value DOUBLE)` with end-to-end checksum verification across all implementations:
 
@@ -48,21 +50,22 @@ Measured on Apple Silicon (macOS, 4 DuckDB worker threads), Zig `0.17.1` (`Relea
 
 | Driver / Access Pattern | Median Latency | Throughput | vs `zig-duckdb` | Zig Heap Allocs | Result Consumption Model |
 |---|---:|---:|---:|---:|---|
-| **`zig-duckdb` Prepared `ChunkView`** | **8.65 ms** | **115.62 M rows/s** | **1.00x (fastest)** | **0 allocs (0 B)** | `duckdb_fetch_chunk` (1 active chunk) |
-| **`zig-duckdb` Ad-hoc `Conn.queryStatic`** | **8.97 ms** | **111.43 M rows/s** | **1.04x** | **0 allocs (0 B)** | `duckdb_fetch_chunk` + multi-stmt guard |
-| **`zig-duckdb` Typed `StructScanner(T)`** | **10.79 ms** | **92.65 M rows/s** | **1.25x** | **0 allocs (0 B)** | Pre-resolved comptime struct projection |
-| `zuckdb.zig`-style Prepared `Rows` (`queryCache`) | 11.33 ms | 88.26 M rows/s | 1.31x slower | 4 allocs (318 B) | Deprecated `duckdb_result_chunk_count` (489 chunks retained) |
-| `zuckdb.zig`-style Ad-hoc `conn.query` | 11.52 ms | 86.80 M rows/s | 1.33x slower | 5 allocs (326 B) | Deprecated `duckdb_result_get_chunk` row cursor |
-| Legacy C `duckdb_value_*` API *(200K rows)* | 31.23 ms | 6.40 M rows/s | 18.1x slower | C `malloc`/`free` per string | Deprecated cell-by-cell value extraction |
-| DuckDB CLI subprocess (`duckdb -json` + `std.json`, *100K rows*) | 67.54 ms | 1.48 M rows/s | 78.1x slower | Child process + JSON buffer | Pipe serialization + JSON parse |
+| **`zig-duckdb` Prepared `ChunkView` + `strings()`** | **8.27 ms** | **120.85 M rows/s** | **1.00x (fastest)** | **0 allocs (0 B)** | `duckdb_fetch_chunk` (1 active chunk) |
+| **`zig-duckdb` Ad-hoc `Conn.queryStatic`** | **8.36 ms** | **119.69 M rows/s** | **1.01x** | **0 allocs (0 B)** | `duckdb_fetch_chunk` + multi-stmt guard |
+| **`zig-duckdb` Typed `StructScanner(T)`** | **10.36 ms** | **96.55 M rows/s** | **1.25x** | **0 allocs (0 B)** | Pre-resolved comptime struct projection |
+| `zuckdb.zig`-style Prepared `Rows` (`queryCache`) | 10.57 ms | 94.64 M rows/s | 1.28x slower | 4 allocs (318 B) | Deprecated `duckdb_result_chunk_count` (489 chunks retained) |
+| `zuckdb.zig`-style Ad-hoc `conn.query` | 10.76 ms | 92.90 M rows/s | 1.30x slower | 5 allocs (326 B) | Deprecated `duckdb_result_get_chunk` row cursor |
+| Legacy C `duckdb_value_*` API *(200K rows)* | 37.13 ms | 5.39 M rows/s | 22.4x slower | C `malloc`/`free` per string | Deprecated cell-by-cell value extraction |
+| DuckDB CLI subprocess (`duckdb -json` + `std.json`, *100K rows*) | 75.88 ms | 1.32 M rows/s | 91.7x slower | Child process + JSON buffer | Pipe serialization + JSON parse |
 
 ### Bulk Ingest (`500,000` rows: `BIGINT`, `VARCHAR`, `DOUBLE`)
 
 | Ingestion Method | Median Latency | Throughput | Relative Speed |
 |---|---:|---:|---:|
-| **`zig-duckdb` `ChunkAppender` (2,048-row `DataChunk`)** | **18.79 ms** | **26.60 M rows/s** | **950x vs `INSERT` / 1.19x vs Row Appender** |
-| Row-by-row C Appender (`duckdb_append_*` + `end_row`) | 22.39 ms | 22.33 M rows/s | 798x vs `INSERT` |
-| Prepared `INSERT` loop inside `BEGIN ... COMMIT` *(20K rows)* | 711.56 ms | 0.028 M rows/s | 1.0x baseline |
+| **`zig-duckdb` `ChunkAppender.appendColumns` (`@memcpy`)** | **14.03 ms** | **35.64 M rows/s** | **1,188x vs `INSERT` / 1.51x vs C Row Appender** |
+| **`zig-duckdb` `ChunkAppender.appendRow` (`DataChunk`)** | **14.32 ms** | **34.92 M rows/s** | **1,164x vs `INSERT` / 1.48x vs C Row Appender** |
+| Row-by-row C Appender (`duckdb_append_*` + `end_row`) | 21.25 ms | 23.53 M rows/s | 784x vs `INSERT` |
+| Prepared `INSERT` loop inside `BEGIN ... COMMIT` *(20K rows)* | 666.29 ms | 0.030 M rows/s | 1.0x baseline |
 
 Reproduce locally:
 
@@ -72,26 +75,20 @@ zig build -Doptimize=ReleaseFast bench
 
 ### Feature, Security & Reliability Matrix
 
-| Capability | `zig-duckdb` | `karlseguin/zuckdb.zig` | Raw `libduckdb` C API | `duckdb -json` CLI |
+| Capability | `zig-duckdb` (`v0.2.0`) | `karlseguin/zuckdb.zig` | Raw `libduckdb` C API | `duckdb -json` CLI |
 |---|---|---|---|---|
 | **Zig toolchain** | **Zig `0.17.1` + `0.18-dev` (`master`)** | Zig `0.16.0` | Manual `@cImport` | Any |
 | **Target DuckDB version** | **DuckDB `2.0+` (runtime ABI verified)** | DuckDB `1.5.2` | Manual | CLI binary |
 | **Clean build without system DuckDB** | **~1s (SHA-pinned prebuilt `v2.0.1` archive)** | ~10–20 min C++ amalgamation build | Manual | Requires host CLI |
-| **Compiles with `DUCKDB_API_ALLOW_DEPRECATED = 0`** | **Yes (enforced in `src/duckdb_c.h`)** | No (uses `duckdb_result_chunk_count` / `get_chunk`) | Depends on caller | N/A |
-| **Zero-copy columnar `[]const T` slices** | **Yes (`ChunkView.slice` + 64-bit validity)** | No (row-by-row `Rows.next` only) | Manual pointer casts | No |
-| **Zero-allocation query path (`0 B` heap)** | **Yes (`queryStatic` + `StaticVectors`)** | No (heap `ArenaAllocator` + `stmt` + `result`) | Manual | No |
-| **Comptime struct & nested `STRUCT`/`LIST`/`ARRAY`/`MAP`** | **Yes (`RowView.scan`, `StructScanner`, `ArraySlice`, `MapSlice`)** | Partial (`List` / scalar / `Enum` read) | Manual | JSON lossy types |
+| **Compiles with `DUCKDB_API_ALLOW_DEPRECATED = 0`** | **Yes (enforced in `src/duckdb_c.h`)** | No (`duckdb_result_chunk_count` / `get_chunk`) | Depends on caller | N/A |
+| **Zero-copy columnar `[]const T` & `StringColumnView`** | **Yes (`ChunkView.slice` + `strings()`)** | No (row-by-row `Rows.next` only) | Manual pointer casts | No |
+| **Zero-allocation query path (`0 B` heap)** | **Yes (`queryStatic`, `scalar`, `row`)** | No (heap `ArenaAllocator` + `stmt` + `result`) | Manual | No |
+| **`@memcpy` slice batch & `queryAppender` upserts** | **Yes (`appendColumns`, `queryAppender`, `appenderCatalog`)** | Row-by-row `Appender` only | Manual | No |
+| **Vectorized Zig scalar UDFs** | **Yes (`Conn.registerScalarFn`)** | No | ~80 lines of C callbacks | No |
+| **Parquet `TIMESTAMP_S` / `MS` / `NS` + `STRUCT` / `MAP` / `ARRAY`** | **Yes (full scalar + nested tree)** | Partial (`List` / scalar / `Enum` read) | Manual | JSON lossy types |
 | **Immutable sandbox (`lock_configuration = true`)** | **Yes (`.sandboxed = true` preset)** | Partial (`enable_external_access` only, unlocked) | Manual | `-safe` flag only |
 | **Stacked multi-statement SQL injection guard** | **Yes (`Error.MultiStatementRejected`)** | No | No | No |
-| **Interior `\x00` C-string truncation check** | **Yes (`Error.NulByteInInput`)** | No | No | OS argv error |
-| **`duckdb_config` / `logical_type` C leak audit** | **Zero leaks (`duckdb_destroy_config` on all paths)** | `DB.init` omits `duckdb_destroy_config` | Caller's burden | Process exit |
-| **Cross-thread query cancellation** | **Yes (`Conn.interrupt()`)** | No | `duckdb_interrupt` | `SIGKILL` child |
-
-### Methodology notes
-
-- All in-process rows run inside the same `zig-duckdb-bench` executable against the same Homebrew `libduckdb` `v2.0.1` dynamic library on the same pre-populated in-memory table, with 7 scan rounds and 5 ingest rounds reporting the median.
-- `zuckdb.zig` targets Zig `0.16.0` and DuckDB `1.5.2`, so it cannot compile directly under Zig `0.17.1` + `DUCKDB_API_ALLOW_DEPRECATED = 0`; the benchmark implements its exact C call sequence (`duckdb_prepare` -> `duckdb_execute_prepared` -> `ArenaAllocator` -> `duckdb_result_chunk_count` -> `duckdb_result_get_chunk` -> per-row validity/type cursor) in `tests/bench.zig` so both execute on identical Zig `0.17.1` codegen and DuckDB `v2.0.1` internals.
-- Legacy `duckdb_value_*` (200K rows) and `duckdb -json` CLI (100K rows) run smaller row counts to keep benchmark wall time under 10 seconds and report normalized throughput (`rows / elapsed_seconds`).
+| **RAII `Tx` auto-rollback + `Conn.interrupt()`** | **Yes (`Conn.begin()`, `Conn.interrupt()`)** | Manual `begin`/`rollback`, no interrupt | Manual | `SIGKILL` child |
 
 ---
 
@@ -100,7 +97,7 @@ zig build -Doptimize=ReleaseFast bench
 Requires **Zig `0.17.0`+** and **DuckDB `2.0.0`+** (`brew install duckdb` on macOS, or pass `.system_libduckdb = false` to automatically fetch the pinned DuckDB `v2.0.1` library archive).
 
 ```sh
-zig fetch --save git+https://github.com/guanchzhou/zig-duckdb#v0.1.0
+zig fetch --save git+https://github.com/guanchzhou/zig-duckdb#v0.2.0
 ```
 
 In your `build.zig`:
@@ -139,7 +136,6 @@ pub fn scanCloudTrailParquet(gpa: std.mem.Allocator, role_arn: []const u8, s3_gl
     var conn = try db.connect();
     defer conn.deinit();
 
-    // Load official DuckDB AWS + HTTPFS core extensions
     try conn.execScript(
         \\INSTALL aws;
         \\LOAD aws;
@@ -147,7 +143,6 @@ pub fn scanCloudTrailParquet(gpa: std.mem.Allocator, role_arn: []const u8, s3_gl
         \\LOAD httpfs;
     );
 
-    // Quote dynamic ARN safely (rejects embedded NUL bytes & escapes single quotes)
     const quoted_role = try duckdb.quoteLiteral(gpa, role_arn);
     defer gpa.free(quoted_role);
 
@@ -165,8 +160,6 @@ pub fn scanCloudTrailParquet(gpa: std.mem.Allocator, role_arn: []const u8, s3_gl
     defer gpa.free(secret_sql);
     _ = try conn.exec(secret_sql, .{});
 
-    // DuckDB pushes column projection and WHERE filters into S3 byte-range requests;
-    // positional `$1` parameterizes the S3 glob safely and blocks multi-statement injection.
     var static_cols = duckdb.StaticVectors(2){};
     var stream = try conn.queryStatic(
         \\SELECT eventSource, count(*)::BIGINT AS events
@@ -193,7 +186,7 @@ pub fn scanCloudTrailParquet(gpa: std.mem.Allocator, role_arn: []const u8, s3_gl
 
 ### 2. Partitioned ZSTD Parquet Export to S3 (`COPY ... TO`)
 
-Stream high-throughput events from Zig into an in-memory table via `ChunkAppender` (`26.6M rows/s`), then flush compressed, Hive-partitioned Parquet objects to S3 via multipart upload:
+Ingest columnar slices at `35.6M rows/s` via `ChunkAppender.appendColumns`, then flush compressed, Hive-partitioned Parquet objects to S3:
 
 ```zig
 pub fn flushEventsToS3(gpa: std.mem.Allocator, conn: *duckdb.Conn, s3_prefix: []const u8) !void {
@@ -202,11 +195,15 @@ pub fn flushEventsToS3(gpa: std.mem.Allocator, conn: *duckdb.Conn, s3_prefix: []
         .{},
     );
 
+    const day = comptime duckdb.Date.fromYmd(2026, 12, 7) catch unreachable;
     {
         var app = try conn.appender(null, "staging");
         defer app.deinit();
-        try app.appendRow(.{ duckdb.Date{ .days = 20_790 }, "checkout-api", @as(f64, 14.2) });
-        try app.appendRow(.{ duckdb.Date{ .days = 20_790 }, "billing-worker", @as(f64, 8.7) });
+        try app.appendColumns(.{
+            &[_]duckdb.Date{ day, day },
+            &[_][]const u8{ "checkout-api", "billing-worker" },
+            &[_]f64{ 14.2, 8.7 },
+        });
         try app.close();
     }
 
@@ -252,10 +249,6 @@ pub fn queryAwsS3Tables(gpa: std.mem.Allocator, s3_table_bucket_arn: []const u8)
     const quoted_arn = try duckdb.quoteLiteral(gpa, s3_table_bucket_arn);
     defer gpa.free(quoted_arn);
 
-    // Attach Amazon S3 Tables Iceberg catalog:
-    // (For AWS Glue Catalog instead, pass your 12-digit AWS account ID and ENDPOINT_TYPE 'glue'.
-    // In non-amazonaws.com partitions such as cn-north-1, pass URI 's3tables.<region>.amazonaws.com.cn/iceberg'
-    // and AUTHORIZATION_TYPE 'sigv4' instead of ENDPOINT_TYPE.)
     const attach_sql = try std.fmt.allocPrint(gpa,
         \\ATTACH {s} AS s3_lake (
         \\    TYPE iceberg,
@@ -278,8 +271,10 @@ pub fn queryAwsS3Tables(gpa: std.mem.Allocator, s3_table_bucket_arn: []const u8)
     defer stream.deinit();
 
     while (try stream.nextChunk()) |chunk| {
+        const tiers = try chunk.strings(0);
         const revenues = try chunk.slice(i64, 1);
-        for (revenues) |cents| {
+        for (revenues, 0..) |cents, i| {
+            _ = tiers.getUnchecked(i);
             _ = cents;
         }
     }
@@ -336,11 +331,15 @@ defer res.deinit();
 
 ## Core API Quick Start
 
-### Zero-Copy Columnar Streaming (`0` Zig Heap Allocations)
+### Zero-Copy Columnar Streaming, `Conn.scalar`, RAII `Tx`, `queryAppender`, & Zig UDFs
 
 ```zig
 const std = @import("std");
 const duckdb = @import("duckdb");
+
+fn clampLatency(ms: f64, cap: f64) f64 {
+    return @min(ms, cap);
+}
 
 pub fn main(init: std.process.Init) !void {
     var db = try duckdb.DB.openInMemory(init.gpa, .{
@@ -352,46 +351,39 @@ pub fn main(init: std.process.Init) !void {
     var conn = try db.connect();
     defer conn.deinit();
 
-    var static_cols = duckdb.StaticVectors(2){};
-    var stream = try conn.queryStatic(
-        "SELECT range::BIGINT AS id, (range * 1.5)::DOUBLE AS score FROM range($1)",
-        .{@as(i64, 1_000_000)},
-        static_cols.buffer(),
-    );
-    defer stream.deinit();
+    // Register a native Zig function directly into DuckDB's vectorized engine
+    try conn.registerScalarFn("clamp_latency", clampLatency);
 
-    var total: f64 = 0;
-    while (try stream.nextChunk()) |chunk| {
-        const ids = try chunk.slice(i64, 0);
-        const scores = try chunk.slice(f64, 1);
-        for (ids, scores) |id, s| {
-            total += s + @as(f64, @floatFromInt(id));
-        }
+    // RAII transaction: automatically rolls back on early error return unless committed
+    {
+        var tx = try conn.begin();
+        defer tx.deinit();
+        _ = try conn.exec("CREATE TABLE service_rollups (id BIGINT PRIMARY KEY, p99 DOUBLE)", .{});
+        try tx.commit();
     }
-}
-```
 
-### Comptime Struct & Nested `STRUCT` / `LIST` / `ARRAY` / `MAP` Decoding
+    // Stream 2,048-row DataChunks directly into an ON CONFLICT upsert (DuckDB 2.0 queryAppender)
+    {
+        var qapp = try conn.queryAppender(
+            \\INSERT INTO service_rollups
+            \\SELECT id, p99 FROM batch
+            \\ON CONFLICT (id) DO UPDATE SET p99 = greatest(service_rollups.p99, EXCLUDED.p99)
+        ,
+            &.{ .bigint, .double },
+            .{ .table_name = "batch", .column_names = &.{ "id", "p99" } },
+        );
+        defer qapp.deinit();
+        try qapp.appendColumns(.{ &[_]i64{ 1, 2 }, &[_]f64{ 12.4, 240.0 } });
+        try qapp.close();
+    }
 
-```zig
-const ServiceMetric = struct {
-    name: []const u8,
-    meta: struct {
-        ns: []const u8,
-        replicas: i32,
-    },
-};
-
-var res = try conn.query(
-    "SELECT 'gateway' AS name, {'ns': 'prod', 'replicas': 3} AS meta",
-    .{},
-);
-defer res.deinit();
-
-if (try res.nextRow()) |row| {
-    const item = try row.scan(ServiceMetric);
-    // item.name == "gateway", item.meta.ns == "prod", item.meta.replicas == 3
-    _ = item;
+    // Zero-allocation one-line scalar query calling our Zig UDF
+    const capped_max = (try conn.scalar(
+        f64,
+        "SELECT max(clamp_latency(p99, $1)) FROM service_rollups",
+        .{@as(f64, 100.0)},
+    )).?;
+    _ = capped_max; // 100.0
 }
 ```
 
@@ -399,7 +391,7 @@ if (try res.nextRow()) |row| {
 
 ```zig
 var db = try duckdb.DB.openInMemory(gpa, .{
-    .sandboxed = true, // disables external I/O + extensions and sets lock_configuration = true
+    .sandboxed = true, // disables external I/O + auto-extensions and sets lock_configuration = true
     .threads = 2,
     .memory_limit = "256MB",
     .max_temp_directory_size = "512MB",
@@ -409,8 +401,9 @@ defer db.deinit();
 var conn = try db.connect();
 defer conn.deinit();
 
-// Attempting `read_parquet('s3://...')`, `COPY ... TO '/etc/...'`, `SET enable_external_access = true`,
-// or stacked `SELECT 1; DROP TABLE ...` fails deterministically before touching external resources.
+// Attempting `read_parquet('s3://...')`, `COPY ... TO '/etc/...'`, `INSTALL httpfs`,
+// `SET enable_external_access = true`, or stacked `SELECT 1; DROP TABLE ...`
+// fails deterministically before touching external resources.
 ```
 
 ---

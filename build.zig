@@ -78,6 +78,9 @@ pub fn build(b: *std.Build) void {
         .name = "zig-duckdb-bench",
         .root_module = bench_mod,
     });
+    const install_bench = b.addInstallArtifact(bench_exe, .{});
+    b.step("bench-compile", "Compile benchmark executable without running").dependOn(&install_bench.step);
+
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.has_side_effects = true;
     b.step("bench", "Run streaming scan and DataChunk appender throughput benchmark").dependOn(&run_bench.step);

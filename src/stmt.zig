@@ -159,11 +159,7 @@ pub const Stmt = struct {
                 if (comptime isStringSlice(V)) {
                     const s: []const u8 = value;
                     const ptr: [*c]const u8 = if (s.len > 0) s.ptr else "";
-                    const val = c.duckdb_create_varchar_length(ptr, s.len);
-                    if (val == null) return Error.BindFailed;
-                    var mut_val = val;
-                    defer c.duckdb_destroy_value(&mut_val);
-                    break :blk c.duckdb_bind_value(self.raw_stmt, param_idx, val);
+                    break :blk c.duckdb_bind_varchar_length(self.raw_stmt, param_idx, ptr, s.len);
                 }
                 @compileError("Unsupported parameter type for Stmt.bind: " ++ @typeName(V));
             },
@@ -173,7 +169,7 @@ pub const Stmt = struct {
     }
 
     /// Execute a prepared statement using DuckDB 2.0's non-deprecated streaming pipeline
-    /// (`duckdb_pending_prepared` -> `duckdb_execute_pending` -> `StreamResult`).
+    /// (`duckdb_execute_prepared` -> `duckdb_fetch_chunk` via `StreamResult`).
     pub fn stream(self: *Stmt, params: anytype) Error!StreamResult {
         return self.streamWithOptions(params, null, null, false);
     }

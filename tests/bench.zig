@@ -218,10 +218,40 @@ pub fn main(init: std.process.Init) !void {
     // =========================================================================
     // 1. Bulk Ingest Comparison (500,000 rows: BIGINT, VARCHAR, DOUBLE)
     // =========================================================================
+    const prebuilt_ids = try base_gpa.alloc(i64, ingest_rows);
+    defer base_gpa.free(prebuilt_ids);
+    const prebuilt_cats = try base_gpa.alloc([]const u8, ingest_rows);
+    defer base_gpa.free(prebuilt_cats);
+    const prebuilt_vals = try base_gpa.alloc(f64, ingest_rows);
+    defer base_gpa.free(prebuilt_vals);
+
+    for (0..ingest_rows) |i| {
+        prebuilt_ids[i] = @intCast(i);
+        prebuilt_cats[i] = if (i % 2 == 0) "alpha" else "beta";
+        prebuilt_vals[i] = @as(f64, @floatFromInt(i)) * 1.25;
+    }
+
+    var col_appender_samples: [ingest_rounds]u64 = undefined;
     var chunk_appender_samples: [ingest_rounds]u64 = undefined;
     var row_appender_samples: [ingest_rounds]u64 = undefined;
 
     for (0..ingest_rounds) |r| {
+        {
+            var db = try duckdb.DB.openInMemory(base_gpa, .{ .threads = 4 });
+            defer db.deinit();
+            var conn = try db.connect();
+            defer conn.deinit();
+            _ = try conn.exec("CREATE TABLE t (id BIGINT, category VARCHAR, value DOUBLE)", .{});
+
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            var app = try conn.appender(null, "t");
+            defer app.deinit();
+            try app.appendColumns(.{ prebuilt_ids, prebuilt_cats, prebuilt_vals });
+            try app.close();
+            const t1 = std.Io.Timestamp.now(io, .awake);
+            col_appender_samples[r] = @intCast(t0.durationTo(t1).nanoseconds);
+        }
+
         {
             var db = try duckdb.DB.openInMemory(base_gpa, .{ .threads = 4 });
             defer db.deinit();
@@ -280,7 +310,8 @@ pub fn main(init: std.process.Init) !void {
         _ = try conn.exec("CREATE TABLE t (id BIGINT, category VARCHAR, value DOUBLE)", .{});
 
         const t0 = std.Io.Timestamp.now(io, .awake);
-        _ = try conn.exec("BEGIN TRANSACTION", .{});
+        var tx = try conn.begin();
+        defer tx.deinit();
         var stmt = try conn.prepare("INSERT INTO t VALUES ($1, $2, $3)");
         defer stmt.deinit();
         for (0..prepared_insert_rows) |i| {
@@ -290,7 +321,7 @@ pub fn main(init: std.process.Init) !void {
                 @as(f64, @floatFromInt(i)) * 1.25,
             });
         }
-        _ = try conn.exec("COMMIT", .{});
+        try tx.commit();
         const t1 = std.Io.Timestamp.now(io, .awake);
         prepared_insert_ns = @intCast(t0.durationTo(t1).nanoseconds);
     }
@@ -348,11 +379,10 @@ pub fn main(init: std.process.Init) !void {
             var rows: usize = 0;
             while (try stream.nextChunk()) |chunk| {
                 const ids = try chunk.slice(i64, 0);
-                const cat_col = try chunk.column(1);
+                const cats = try chunk.strings(1);
                 const vals = try chunk.slice(f64, 2);
-                const raw_strs: [*]const c.duckdb_string_t = @ptrCast(@alignCast(cat_col.data_ptr.?));
                 for (ids, vals, 0..) |id, v, ri| {
-                    const slen: usize = @intCast(raw_strs[ri].value.inlined.length);
+                    const slen = cats.getUnchecked(ri).len;
                     sum += v + @as(f64, @floatFromInt(id)) + @as(f64, @floatFromInt(slen));
                 }
                 rows += chunk.row_count;
@@ -375,11 +405,10 @@ pub fn main(init: std.process.Init) !void {
             var rows: usize = 0;
             while (try stream.nextChunk()) |chunk| {
                 const ids = try chunk.slice(i64, 0);
-                const cat_col = try chunk.column(1);
+                const cats = try chunk.strings(1);
                 const vals = try chunk.slice(f64, 2);
-                const raw_strs: [*]const c.duckdb_string_t = @ptrCast(@alignCast(cat_col.data_ptr.?));
                 for (ids, vals, 0..) |id, v, ri| {
-                    const slen: usize = @intCast(raw_strs[ri].value.inlined.length);
+                    const slen = cats.getUnchecked(ri).len;
                     sum += v + @as(f64, @floatFromInt(id)) + @as(f64, @floatFromInt(slen));
                 }
                 rows += chunk.row_count;
@@ -536,6 +565,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    const med_col_app = medianNs(&col_appender_samples);
     const med_chunk_app = medianNs(&chunk_appender_samples);
     const med_row_app = medianNs(&row_appender_samples);
     const med_zero_copy = medianNs(&zero_copy_samples);
@@ -554,9 +584,10 @@ pub fn main(init: std.process.Init) !void {
         "DuckDB {s} | zig-duckdb comparative benchmark\n" ++
             "====================================================================================\n" ++
             "1) Bulk Ingest — 500,000 rows (BIGINT, VARCHAR, DOUBLE), median of {d} runs\n" ++
-            "  zig-duckdb ChunkAppender (2048-row DataChunk): {d:.2} ms | {d:.2} M rows/s\n" ++
-            "  Row-by-row C Appender (duckdb_append_*):       {d:.2} ms | {d:.2} M rows/s\n" ++
-            "  Prepared INSERT in TX ({d} rows):           {d:.2} ms | {d:.3} M rows/s\n" ++
+            "  zig-duckdb ChunkAppender.appendColumns (@memcpy):{d:.2} ms | {d:.2} M rows/s\n" ++
+            "  zig-duckdb ChunkAppender.appendRow (DataChunk):  {d:.2} ms | {d:.2} M rows/s\n" ++
+            "  Row-by-row C Appender (duckdb_append_*):         {d:.2} ms | {d:.2} M rows/s\n" ++
+            "  Prepared INSERT in TX ({d} rows):             {d:.2} ms | {d:.3} M rows/s\n" ++
             "\n" ++
             "2) Analytical Scan — 1,000,000 rows (BIGINT, VARCHAR, DOUBLE), median of {d} runs\n" ++
             "  zig-duckdb Prepared Columnar (ChunkView):      {d:.2} ms | {d:.2} M rows/s | {d} Zig allocs ({d} B)\n" ++
@@ -569,6 +600,8 @@ pub fn main(init: std.process.Init) !void {
         .{
             duckdb.libraryVersion(),
             ingest_rounds,
+            nsToMs(med_col_app),
+            mRowsPerSec(ingest_rows, med_col_app),
             nsToMs(med_chunk_app),
             mRowsPerSec(ingest_rows, med_chunk_app),
             nsToMs(med_row_app),
